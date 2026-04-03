@@ -262,6 +262,124 @@ impl DingtalkClient {
         let _ = tx.send(dingtalk_msg).await;
         Ok(())
     }
+
+    pub async fn reply_message(&self, _msg_id: &str, markdown: &str) -> anyhow::Result<(String, String)> {
+        let token = self.get_access_token().await?;
+        #[derive(Deserialize)]
+        struct Resp { #[serde(rename = "processQueryKey")] key: Option<String> }
+
+        let resp: Resp = self.http
+            .post(format!("{DINGTALK_API_BASE}/v1.0/robot/oToMessages/batchSend"))
+            .header("x-acs-dingtalk-access-token", &token)
+            .json(&serde_json::json!({
+                "msgKey": "sampleMarkdown",
+                "msgParam": serde_json::json!({ "title": "Reply", "text": markdown }).to_string(),
+                "robotCode": self.app_key,
+            }))
+            .send().await?
+            .json().await?;
+
+        let key = resp.key.unwrap_or_default();
+        Ok((key.clone(), key))
+    }
+
+    pub async fn update_message(&self, _msg_id: &str, _markdown: &str) -> anyhow::Result<()> {
+        // 钉钉暂不支持消息更新，noop
+        Ok(())
+    }
+
+    pub async fn download_resource(&self, _msg_id: &str, download_code: &str) -> anyhow::Result<Vec<u8>> {
+        let token = self.get_access_token().await?;
+        let bytes = self.http
+            .post(format!("{DINGTALK_API_BASE}/v1.0/robot/messageFiles/download"))
+            .header("x-acs-dingtalk-access-token", &token)
+            .json(&serde_json::json!({
+                "downloadCode": download_code,
+                "robotCode": self.app_key,
+            }))
+            .send().await?
+            .bytes().await?;
+        Ok(bytes.to_vec())
+    }
+
+    pub async fn upload_image(&self, file_name: &str, data: &[u8]) -> anyhow::Result<String> {
+        self.upload_media("image", file_name, "image/png", data).await
+    }
+
+    pub async fn upload_file(&self, file_name: &str, data: &[u8]) -> anyhow::Result<String> {
+        self.upload_media("file", file_name, "application/octet-stream", data).await
+    }
+
+    async fn upload_media(&self, media_type: &str, file_name: &str, mime: &str, data: &[u8]) -> anyhow::Result<String> {
+        let token = self.get_access_token().await?;
+        let part = reqwest::multipart::Part::bytes(data.to_vec())
+            .file_name(file_name.to_string())
+            .mime_str(mime)?;
+        let form = reqwest::multipart::Form::new()
+            .text("type", media_type.to_string())
+            .text("robotCode", self.app_key.clone())
+            .part("file", part);
+
+        #[derive(Deserialize)]
+        struct Resp { #[serde(rename = "mediaId")] media_id: Option<String> }
+
+        let resp: Resp = self.http
+            .post(format!("{DINGTALK_API_BASE}/v1.0/robot/messageFiles/upload"))
+            .header("x-acs-dingtalk-access-token", &token)
+            .multipart(form)
+            .send().await?
+            .json().await?;
+
+        resp.media_id.context("missing mediaId")
+    }
+
+    pub async fn send_image_reply(&self, _msg_id: &str, media_id: &str) -> anyhow::Result<()> {
+        let token = self.get_access_token().await?;
+        self.http
+            .post(format!("{DINGTALK_API_BASE}/v1.0/robot/oToMessages/batchSend"))
+            .header("x-acs-dingtalk-access-token", &token)
+            .json(&serde_json::json!({
+                "msgKey": "sampleImageMsg",
+                "msgParam": serde_json::json!({ "photoURL": media_id }).to_string(),
+                "robotCode": self.app_key,
+            }))
+            .send().await?;
+        Ok(())
+    }
+
+    pub async fn send_file_reply(&self, _msg_id: &str, media_id: &str) -> anyhow::Result<()> {
+        let token = self.get_access_token().await?;
+        self.http
+            .post(format!("{DINGTALK_API_BASE}/v1.0/robot/oToMessages/batchSend"))
+            .header("x-acs-dingtalk-access-token", &token)
+            .json(&serde_json::json!({
+                "msgKey": "sampleFile",
+                "msgParam": serde_json::json!({ "mediaId": media_id }).to_string(),
+                "robotCode": self.app_key,
+            }))
+            .send().await?;
+        Ok(())
+    }
+
+    pub async fn send_card(&self, chat_id: &str, _chat_type: &str, markdown: &str) -> anyhow::Result<String> {
+        let token = self.get_access_token().await?;
+        #[derive(Deserialize)]
+        struct Resp { #[serde(rename = "processQueryKey")] key: Option<String> }
+
+        let resp: Resp = self.http
+            .post(format!("{DINGTALK_API_BASE}/v1.0/robot/groupMessages/send"))
+            .header("x-acs-dingtalk-access-token", &token)
+            .json(&serde_json::json!({
+                "msgKey": "sampleMarkdown",
+                "msgParam": serde_json::json!({ "title": "Message", "text": markdown }).to_string(),
+                "robotCode": self.app_key,
+                "openConversationId": chat_id,
+            }))
+            .send().await?
+            .json().await?;
+
+        Ok(resp.key.unwrap_or_default())
+    }
 }
 
 #[cfg(test)]
