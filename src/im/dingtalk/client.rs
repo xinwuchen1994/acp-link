@@ -2,8 +2,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::sync::RwLock;
+use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 const DINGTALK_API_BASE: &str = "https://api.dingtalk.com";
 const TOKEN_REFRESH_SKEW: Duration = Duration::from_secs(120);
@@ -129,6 +131,136 @@ impl DingtalkClient {
         let mut guard = self.token.write().await;
         *guard = Some(CachedToken { token: token.clone(), expires_at });
         Ok(token)
+    }
+
+    async fn get_stream_endpoint(&self) -> anyhow::Result<(String, String)> {
+        let token = self.get_access_token().await?;
+        #[derive(Deserialize)]
+        struct Resp { endpoint: Option<String>, ticket: Option<String> }
+
+        let resp: Resp = self
+            .http
+            .post(format!("{DINGTALK_API_BASE}/v1.0/gateway/connections/open"))
+            .header("x-acs-dingtalk-access-token", &token)
+            .json(&serde_json::json!({
+                "clientId": self.app_key,
+                "clientSecret": self.app_secret,
+            }))
+            .send().await?
+            .json().await?;
+
+        Ok((resp.endpoint.context("missing endpoint")?, resp.ticket.context("missing ticket")?))
+    }
+
+    pub async fn listen(&self, tx: tokio::sync::mpsc::Sender<DingtalkMessage>) -> anyhow::Result<()> {
+        let (endpoint, ticket) = self.get_stream_endpoint().await?;
+        let url = format!("{endpoint}?ticket={ticket}");
+        let (ws_stream, _) = tokio_tungstenite::connect_async(&url).await?;
+        let (mut write, mut read) = ws_stream.split();
+
+        tracing::info!("dingtalk stream connected");
+
+        while let Some(msg) = read.next().await {
+            let msg = match msg {
+                Ok(m) => m,
+                Err(e) => { tracing::warn!("dingtalk ws error: {e}"); break; }
+            };
+            match msg {
+                WsMsg::Text(text) => {
+                    if let Err(e) = self.handle_stream_event(&text, &mut write, &tx).await {
+                        tracing::warn!("dingtalk handle event error: {e}");
+                    }
+                }
+                WsMsg::Ping(data) => { let _ = write.send(WsMsg::Pong(data)).await; }
+                WsMsg::Close(_) => break,
+                _ => {}
+            }
+        }
+
+        tracing::info!("dingtalk stream disconnected");
+        Ok(())
+    }
+
+    async fn handle_stream_event(
+        &self,
+        text: &str,
+        write: &mut futures_util::stream::SplitSink<
+            tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+            WsMsg,
+        >,
+        tx: &tokio::sync::mpsc::Sender<DingtalkMessage>,
+    ) -> anyhow::Result<()> {
+        #[derive(Deserialize)]
+        struct StreamEvent {
+            headers: Option<StreamEventHeaders>,
+            data: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct StreamEventHeaders {
+            #[serde(rename = "contentType")]
+            content_type: Option<String>,
+            #[serde(rename = "messageId")]
+            message_id: Option<String>,
+            topic: Option<String>,
+        }
+
+        let event: StreamEvent = serde_json::from_str(text)?;
+
+        // Ack the event
+        if let Some(ref headers) = event.headers {
+            if let Some(ref mid) = headers.message_id {
+                let ack = serde_json::json!({
+                    "code": 200,
+                    "headers": { "contentType": "application/json", "messageId": mid },
+                    "message": "OK", "data": ""
+                });
+                let _ = write.send(WsMsg::Text(ack.to_string().into())).await;
+            }
+        }
+
+        // Only process bot callback events
+        let topic = event.headers.as_ref().and_then(|h| h.topic.as_deref()).unwrap_or("");
+        if topic != "/v1.0/im/bot/messages/get" {
+            return Ok(());
+        }
+
+        let data = event.data.context("missing data")?;
+
+        #[derive(Deserialize)]
+        struct BotPayload {
+            #[serde(rename = "msgId")]
+            msg_id: Option<String>,
+            #[serde(rename = "conversationId")]
+            conversation_id: Option<String>,
+            #[serde(rename = "conversationType")]
+            conversation_type: Option<String>,
+            #[serde(rename = "senderId")]
+            sender_id: Option<String>,
+            #[serde(rename = "msgtype")]
+            msg_type: Option<String>,
+            text: Option<serde_json::Value>,
+            content: Option<serde_json::Value>,
+            #[serde(rename = "createAt")]
+            create_at: Option<u64>,
+        }
+
+        let payload: BotPayload = serde_json::from_str(&data)?;
+        let msg_type = payload.msg_type.as_deref().unwrap_or("text");
+        let raw_content = payload.text.or(payload.content)
+            .map(|v| v.to_string()).unwrap_or_default();
+
+        let dingtalk_msg = DingtalkMessage {
+            msg_id: payload.msg_id.unwrap_or_default(),
+            conversation_id: payload.conversation_id.unwrap_or_default(),
+            conversation_type: payload.conversation_type.unwrap_or_default(),
+            sender_id: payload.sender_id.unwrap_or_default(),
+            content: parse_message_content(msg_type, &raw_content),
+            timestamp: payload.create_at.unwrap_or(0) / 1000,
+            topic_id: None,
+        };
+
+        let _ = tx.send(dingtalk_msg).await;
+        Ok(())
     }
 }
 
