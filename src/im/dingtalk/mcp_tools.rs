@@ -1,8 +1,79 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use super::client::DingtalkClient;
 
-pub fn list() -> Vec<Value> { vec![] }
+pub fn list() -> Vec<Value> {
+    vec![json!({
+        "name": "dingtalk_send_file",
+        "description": "Upload and send a file to the current DingTalk chat. Image files (.png/.jpg/.gif/.webp/.bmp) sent as inline image; otherwise as file attachment.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": { "type": "string", "description": "Absolute path to the file to upload" },
+                "message_id": { "type": "string", "description": "The DingTalk message_id to reply to" },
+                "file_name": { "type": "string", "description": "Optional display name for the file" }
+            },
+            "required": ["file_path", "message_id"]
+        }
+    })]
+}
 
-pub async fn call(tool_name: &str, _args: &Value, _client: &DingtalkClient) -> Result<Value, String> {
-    Err(format!("unknown tool: {tool_name}"))
+pub async fn call(tool_name: &str, args: &Value, client: &DingtalkClient) -> Result<Value, String> {
+    match tool_name {
+        "dingtalk_send_file" => send_file(args, client).await,
+        _ => Err(format!("unknown tool: {tool_name}")),
+    }
+}
+
+fn is_image_file(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")
+        || lower.ends_with(".gif") || lower.ends_with(".webp") || lower.ends_with(".bmp")
+}
+
+async fn send_file(args: &Value, client: &DingtalkClient) -> Result<Value, String> {
+    let file_path = args.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
+    let message_id = args.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+    if file_path.is_empty() || message_id.is_empty() {
+        return Err("file_path and message_id are required".into());
+    }
+
+    let file_name = args.get("file_name").and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| std::path::Path::new(file_path)
+            .file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string());
+
+    let data = std::fs::read(file_path).map_err(|e| format!("read file failed: {e}"))?;
+
+    if is_image_file(file_path) {
+        let media_id = client.upload_image(&file_name, &data).await.map_err(|e| format!("{e:#}"))?;
+        client.send_image_reply(message_id, &media_id).await.map_err(|e| format!("{e:#}"))?;
+        Ok(json!({ "status": "sent", "type": "image", "media_id": media_id }))
+    } else {
+        let media_id = client.upload_file(&file_name, &data).await.map_err(|e| format!("{e:#}"))?;
+        client.send_file_reply(message_id, &media_id).await.map_err(|e| format!("{e:#}"))?;
+        Ok(json!({ "status": "sent", "type": "file", "media_id": media_id, "file_name": file_name }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_list_returns_one_tool() {
+        let tools = list();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "dingtalk_send_file");
+        let required = tools[0]["inputSchema"]["required"].as_array().unwrap();
+        assert!(required.contains(&json!("file_path")));
+        assert!(required.contains(&json!("message_id")));
+    }
+
+    #[tokio::test]
+    async fn test_call_unknown_tool_returns_error() {
+        let client = DingtalkClient::new("k", "s");
+        let result = call("nonexistent", &json!({}), &client).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("unknown tool"));
+    }
 }
