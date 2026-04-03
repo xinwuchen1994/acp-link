@@ -1,19 +1,57 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, RwLock};
 
 use super::client::{DingtalkClient, DingtalkMessage, DingtalkMessageContent};
-use crate::im::{IMChannel, ImMessage, ImMessageContent, TopicSubmission};
+use crate::im::{IMChannel, ImageItem, ImMessage, ImMessageContent, TopicSubmission};
+
+/// 消息上下文，用于回复时确定会话类型和目标
+#[derive(Clone)]
+struct MsgContext {
+    chat_id: String,
+    chat_type: String,
+    sender_id: String,
+}
 
 #[derive(Clone)]
 pub struct DingtalkChannel {
     client: DingtalkClient,
+    /// msg_id → 消息上下文
+    msg_ctx: Arc<RwLock<HashMap<String, MsgContext>>>,
+    /// msg_id → 原始 ImMessage（用于 aggregate_topic）
+    msg_cache: Arc<RwLock<HashMap<String, ImMessage>>>,
+    /// msg_id → 附带的图片 download codes（richText 混合消息）
+    msg_images: Arc<RwLock<HashMap<String, Vec<String>>>>,
+    /// track_id → finalize 定时器
+    finalize_timers: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
 }
 
 impl DingtalkChannel {
-    pub fn new(app_key: &str, app_secret: &str) -> Self {
+    pub fn new(client_id: &str, client_secret: &str) -> Self {
         Self {
-            client: DingtalkClient::new(app_key, app_secret),
+            client: DingtalkClient::new(client_id, client_secret),
+            msg_ctx: Arc::new(RwLock::new(HashMap::new())),
+            msg_cache: Arc::new(RwLock::new(HashMap::new())),
+            msg_images: Arc::new(RwLock::new(HashMap::new())),
+            finalize_timers: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// 获取消息上下文，先查 msg_ctx，找不到再查 msg_cache
+    async fn get_ctx(&self, message_id: &str) -> Option<MsgContext> {
+        let ctx = self.msg_ctx.read().await;
+        if let Some(c) = ctx.get(message_id) {
+            return Some(c.clone());
+        }
+        drop(ctx);
+        let cache = self.msg_cache.read().await;
+        cache.get(message_id).map(|m| MsgContext {
+            chat_id: m.chat_id.clone(),
+            chat_type: m.chat_type.clone(),
+            sender_id: m.sender_id.clone(),
+        })
     }
 }
 
@@ -23,9 +61,23 @@ impl IMChannel for DingtalkChannel {
 
     async fn listen(&self, tx: mpsc::Sender<ImMessage>) -> anyhow::Result<()> {
         let (inner_tx, mut inner_rx) = mpsc::channel::<DingtalkMessage>(256);
+        let msg_ctx = self.msg_ctx.clone();
+        let msg_cache = self.msg_cache.clone();
+        let msg_images = self.msg_images.clone();
         let forward_handle = tokio::spawn(async move {
             while let Some(msg) = inner_rx.recv().await {
-                if tx.send(convert_message(msg)).await.is_err() { break; }
+                let image_codes = msg.image_codes.clone();
+                let im_msg = convert_message(msg);
+                msg_ctx.write().await.insert(im_msg.message_id.clone(), MsgContext {
+                    chat_id: im_msg.chat_id.clone(),
+                    chat_type: im_msg.chat_type.clone(),
+                    sender_id: im_msg.sender_id.clone(),
+                });
+                if !image_codes.is_empty() {
+                    msg_images.write().await.insert(im_msg.message_id.clone(), image_codes);
+                }
+                msg_cache.write().await.insert(im_msg.message_id.clone(), im_msg.clone());
+                if tx.send(im_msg).await.is_err() { break; }
             }
         });
         let result = self.client.listen(inner_tx).await;
@@ -34,20 +86,70 @@ impl IMChannel for DingtalkChannel {
     }
 
     async fn reply_message(&self, message_id: &str, markdown: &str) -> anyhow::Result<(String, String)> {
-        self.client.reply_message(message_id, markdown).await
+        let ctx = self.get_ctx(message_id).await.unwrap_or(MsgContext {
+            chat_id: String::new(), chat_type: "1".into(), sender_id: String::new(),
+        });
+        // 创建 AI 卡片并投递
+        let track_id = self.client.create_and_deliver_card(
+            &ctx.chat_id, &ctx.chat_type, &ctx.sender_id, markdown
+        ).await?;
+        // 关联 track_id 到同一个上下文
+        self.msg_ctx.write().await.insert(track_id.clone(), ctx);
+        Ok((track_id.clone(), message_id.to_string()))
     }
+
     async fn update_message(&self, message_id: &str, markdown: &str) -> anyhow::Result<()> {
-        self.client.update_message(message_id, markdown).await
+        // 流式更新卡片内容
+        self.client.streaming_update_card(message_id, markdown, false).await?;
+
+        // 取消之前的 finalize 定时器
+        if let Some(h) = self.finalize_timers.write().await.remove(message_id) {
+            h.abort();
+        }
+        // 1秒后自动 finalize（如果没有新 update 进来）
+        let client = self.client.clone();
+        let track_id = message_id.to_string();
+        let content = markdown.to_string();
+        let timers = self.finalize_timers.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let _ = client.streaming_update_card(&track_id, &content, true).await;
+            timers.write().await.remove(&track_id);
+        });
+        self.finalize_timers.write().await.insert(message_id.to_string(), handle);
+        Ok(())
     }
+
     async fn download_resource(&self, message_id: &str, file_key: &str, _resource_type: &str) -> anyhow::Result<Vec<u8>> {
         self.client.download_resource(message_id, file_key).await
     }
-    async fn aggregate_topic(&self, topic_id: &str, chat_id: &str) -> anyhow::Result<TopicSubmission> {
+    async fn aggregate_topic(&self, topic_id: &str, _chat_id: &str) -> anyhow::Result<TopicSubmission> {
+        let cache = self.msg_cache.read().await;
+        let mut texts = vec![];
+        if let Some(msg) = cache.get(topic_id) {
+            if let ImMessageContent::Text(t) = &msg.content {
+                texts.push(t.clone());
+            }
+        }
+        let chat_id = cache.get(topic_id).map(|m| m.chat_id.clone()).unwrap_or_default();
+        drop(cache);
+
+        let mut images = vec![];
+        let img_cache = self.msg_images.read().await;
+        if let Some(codes) = img_cache.get(topic_id) {
+            for code in codes {
+                images.push(ImageItem {
+                    message_id: topic_id.to_string(),
+                    image_key: code.clone(),
+                });
+            }
+        }
+
         Ok(TopicSubmission {
             topic_id: topic_id.to_string(),
-            chat_id: chat_id.to_string(),
-            texts: vec![],
-            images: vec![],
+            chat_id,
+            texts,
+            images,
             files: vec![],
             links: vec![],
         })
@@ -77,7 +179,7 @@ impl IMChannel for DingtalkChannel {
 
 fn convert_message(msg: DingtalkMessage) -> ImMessage {
     ImMessage {
-        message_id: msg.msg_id,
+        message_id: msg.msg_id.clone(),
         chat_id: msg.conversation_id,
         chat_type: msg.conversation_type,
         sender_id: msg.sender_id,
@@ -105,29 +207,21 @@ mod tests {
     #[test]
     fn test_convert_text_message() {
         let msg = DingtalkMessage {
-            msg_id: "m1".into(),
-            conversation_id: "c1".into(),
-            conversation_type: "2".into(),
-            sender_id: "u1".into(),
-            content: DingtalkMessageContent::Text("hello".into()),
-            timestamp: 1000,
-            topic_id: Some("t1".into()),
+            msg_id: "m1".into(), conversation_id: "c1".into(), conversation_type: "2".into(),
+            sender_id: "u1".into(), content: DingtalkMessageContent::Text("hello".into()),
+            timestamp: 1000, topic_id: Some("t1".into()), image_codes: vec![],
         };
         let im = convert_message(msg);
         assert_eq!(im.message_id, "m1");
         assert_eq!(im.chat_id, "c1");
         assert_eq!(im.sender_id, "u1");
         assert_eq!(im.topic_id, Some("t1".into()));
-        match im.content {
-            ImMessageContent::Text(s) => assert_eq!(s, "hello"),
-            _ => panic!("expected Text"),
-        }
+        match im.content { ImMessageContent::Text(s) => assert_eq!(s, "hello"), _ => panic!("expected Text") }
     }
 
     #[test]
     fn test_convert_image_content() {
-        let content = convert_content(DingtalkMessageContent::Image { download_code: "dc1".into() });
-        match content {
+        match convert_content(DingtalkMessageContent::Image { download_code: "dc1".into() }) {
             ImMessageContent::Image { image_key } => assert_eq!(image_key, "dc1"),
             _ => panic!("expected Image"),
         }
@@ -135,14 +229,9 @@ mod tests {
 
     #[test]
     fn test_convert_file_content() {
-        let content = convert_content(DingtalkMessageContent::File {
-            download_code: "dc2".into(), file_name: "test.pdf".into(), file_size: 2048,
-        });
-        match content {
+        match convert_content(DingtalkMessageContent::File { download_code: "dc2".into(), file_name: "test.pdf".into(), file_size: 2048 }) {
             ImMessageContent::File { file_key, file_name, file_size } => {
-                assert_eq!(file_key, "dc2");
-                assert_eq!(file_name, "test.pdf");
-                assert_eq!(file_size, 2048);
+                assert_eq!(file_key, "dc2"); assert_eq!(file_name, "test.pdf"); assert_eq!(file_size, 2048);
             }
             _ => panic!("expected File"),
         }
@@ -150,10 +239,7 @@ mod tests {
 
     #[test]
     fn test_convert_unsupported_content() {
-        let content = convert_content(DingtalkMessageContent::Unsupported {
-            message_type: "richText".into(), raw_content: "{}".into(),
-        });
-        match content {
+        match convert_content(DingtalkMessageContent::Unsupported { message_type: "richText".into(), raw_content: "{}".into() }) {
             ImMessageContent::Unsupported { message_type, .. } => assert_eq!(message_type, "richText"),
             _ => panic!("expected Unsupported"),
         }

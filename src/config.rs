@@ -34,8 +34,8 @@ pub struct FeishuConfig {
 /// 钉钉应用配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DingtalkConfig {
-    pub app_key: String,
-    pub app_secret: String,
+    pub client_id: String,
+    pub client_secret: String,
 }
 
 /// IM 平台配置（互斥，只能配置一个平台）
@@ -210,8 +210,8 @@ app_id = "YOUR_APP_ID"
 app_secret = "YOUR_APP_SECRET"
 
 # [im.dingtalk]
-# app_key = "YOUR_APP_KEY"
-# app_secret = "YOUR_APP_SECRET"
+# client_id = "YOUR_CLIENT_ID"
+# client_secret = "YOUR_CLIENT_SECRET"
 
 [backend]
 cmd = "kiro-cli"
@@ -446,8 +446,8 @@ pool_size = 8
         let tmp = make_temp_dir();
         let content = r#"
 [im.dingtalk]
-app_key = "dk_test"
-app_secret = "dk_secret"
+client_id = "dk_test"
+client_secret = "dk_secret"
 
 [backend]
 cmd = "kiro"
@@ -458,8 +458,8 @@ args = ["acp"]
 
         let config = AppConfig::load(&config_path).expect("should load dingtalk config");
         let dt = config.im.dingtalk.as_ref().expect("dingtalk config should exist");
-        assert_eq!(dt.app_key, "dk_test");
-        assert_eq!(dt.app_secret, "dk_secret");
+        assert_eq!(dt.client_id, "dk_test");
+        assert_eq!(dt.client_secret, "dk_secret");
         assert!(config.im.feishu.is_none());
 
         std::fs::remove_dir_all(&tmp).ok();
@@ -474,8 +474,8 @@ app_id = "x"
 app_secret = "y"
 
 [im.dingtalk]
-app_key = "a"
-app_secret = "b"
+client_id = "a"
+client_secret = "b"
 
 [backend]
 cmd = "kiro"

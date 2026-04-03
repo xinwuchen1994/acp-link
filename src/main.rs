@@ -41,8 +41,8 @@ async fn main() -> Result<()> {
         ))
     } else if let Some(ref dingtalk) = config.im.dingtalk {
         Arc::new(acp_link::im::DingtalkChannel::new(
-            &dingtalk.app_key,
-            &dingtalk.app_secret,
+            &dingtalk.client_id,
+            &dingtalk.client_secret,
         ))
     } else {
         anyhow::bail!("未配置 IM 平台")

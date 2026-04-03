@@ -27,6 +27,8 @@ pub struct DingtalkMessage {
     pub content: DingtalkMessageContent,
     pub timestamp: u64,
     pub topic_id: Option<String>,
+    /// richText 消息中附带的图片 download codes
+    pub image_codes: Vec<String>,
 }
 
 /// 钉钉消息内容
@@ -57,10 +59,18 @@ fn parse_message_content(msg_type: &str, raw: &str) -> DingtalkMessageContent {
             file_name: v.get("fileName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             file_size: v.get("fileSize").and_then(|v| v.as_u64()).unwrap_or(0),
         },
-        "audio" => DingtalkMessageContent::Audio {
-            download_code: v.get("downloadCode").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            duration_ms: v.get("duration").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-        },
+        "audio" => {
+            // 优先使用语音识别文字
+            if let Some(text) = v.get("recognition").and_then(|v| v.as_str()) {
+                if !text.is_empty() {
+                    return DingtalkMessageContent::Text(text.to_string());
+                }
+            }
+            DingtalkMessageContent::Audio {
+                download_code: v.get("downloadCode").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                duration_ms: v.get("duration").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+            }
+        }
         "video" => DingtalkMessageContent::Video {
             download_code: v.get("downloadCode").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             file_name: v.get("fileName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
@@ -68,11 +78,50 @@ fn parse_message_content(msg_type: &str, raw: &str) -> DingtalkMessageContent {
             width: v.get("videoMediaWidth").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
             height: v.get("videoMediaHeight").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
         },
+        "richText" => {
+            if let Some(arr) = v.get("richText").and_then(|v| v.as_array()) {
+                let mut download_code = String::new();
+                let mut texts = Vec::new();
+                for item in arr {
+                    if let Some(dc) = item.get("downloadCode").and_then(|v| v.as_str()) {
+                        if !dc.is_empty() && download_code.is_empty() {
+                            download_code = dc.to_string();
+                        }
+                    }
+                    if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                        let t = t.trim();
+                        if !t.is_empty() { texts.push(t.to_string()); }
+                    }
+                }
+                // 有文字就当文字消息（可触发 ACP），图片暂时忽略
+                if !texts.is_empty() {
+                    return DingtalkMessageContent::Text(texts.join(" "));
+                }
+                if !download_code.is_empty() {
+                    return DingtalkMessageContent::Image { download_code };
+                }
+            }
+            DingtalkMessageContent::Unsupported { message_type: msg_type.to_string(), raw_content: raw.to_string() }
+        }
         _ => DingtalkMessageContent::Unsupported {
             message_type: msg_type.to_string(),
             raw_content: raw.to_string(),
         },
     }
+}
+
+fn extract_image_codes(msg_type: &str, raw: &str) -> Vec<String> {
+    if msg_type == "richText" {
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+        if let Some(arr) = v.get("richText").and_then(|v| v.as_array()) {
+            return arr.iter()
+                .filter_map(|item| item.get("downloadCode").and_then(|v| v.as_str()))
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+        }
+    }
+    vec![]
 }
 
 #[derive(Clone)]
@@ -85,10 +134,14 @@ pub struct DingtalkClient {
 
 impl DingtalkClient {
     pub fn new(app_key: &str, app_secret: &str) -> Self {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_default();
         Self {
             app_key: app_key.to_string(),
             app_secret: app_secret.to_string(),
-            http: reqwest::Client::new(),
+            http,
             token: Arc::new(RwLock::new(None)),
         }
     }
@@ -145,6 +198,9 @@ impl DingtalkClient {
             .json(&serde_json::json!({
                 "clientId": self.app_key,
                 "clientSecret": self.app_secret,
+                "subscriptions": [
+                    { "type": "CALLBACK", "topic": "/v1.0/im/bot/messages/get" }
+                ]
             }))
             .send().await?
             .json().await?;
@@ -237,6 +293,8 @@ impl DingtalkClient {
             conversation_type: Option<String>,
             #[serde(rename = "senderId")]
             sender_id: Option<String>,
+            #[serde(rename = "senderStaffId")]
+            sender_staff_id: Option<String>,
             #[serde(rename = "msgtype")]
             msg_type: Option<String>,
             text: Option<serde_json::Value>,
@@ -254,53 +312,118 @@ impl DingtalkClient {
             msg_id: payload.msg_id.unwrap_or_default(),
             conversation_id: payload.conversation_id.unwrap_or_default(),
             conversation_type: payload.conversation_type.unwrap_or_default(),
-            sender_id: payload.sender_id.unwrap_or_default(),
+            sender_id: payload.sender_staff_id.or(payload.sender_id).unwrap_or_default(),
             content: parse_message_content(msg_type, &raw_content),
             timestamp: payload.create_at.unwrap_or(0) / 1000,
             topic_id: None,
+            image_codes: extract_image_codes(msg_type, &raw_content),
         };
 
         let _ = tx.send(dingtalk_msg).await;
         Ok(())
     }
 
-    pub async fn reply_message(&self, _msg_id: &str, markdown: &str) -> anyhow::Result<(String, String)> {
+    pub async fn create_and_deliver_card(&self, conversation_id: &str, conversation_type: &str, sender_id: &str, content: &str) -> anyhow::Result<String> {
         let token = self.get_access_token().await?;
-        #[derive(Deserialize)]
-        struct Resp { #[serde(rename = "processQueryKey")] key: Option<String> }
+        let track_id = uuid::Uuid::new_v4().to_string().replace("-", "");
 
-        let resp: Resp = self.http
-            .post(format!("{DINGTALK_API_BASE}/v1.0/robot/oToMessages/batchSend"))
-            .header("x-acs-dingtalk-access-token", &token)
-            .json(&serde_json::json!({
-                "msgKey": "sampleMarkdown",
-                "msgParam": serde_json::json!({ "title": "Reply", "text": markdown }).to_string(),
+        let (open_space_id, space_model) = if conversation_type == "2" {
+            // 群聊
+            (
+                format!("dtv1.card//IM_ROBOT.{conversation_id}"),
+                serde_json::json!({ "supportForward": true })
+            )
+        } else {
+            // 单聊
+            (
+                format!("dtv1.card//IM_ROBOT.{sender_id}"),
+                serde_json::json!({ "supportForward": true })
+            )
+        };
+
+        let body = serde_json::json!({
+            "cardTemplateId": "3f726839-74cc-4879-9c49-379806a4a52d.schema",
+            "outTrackId": track_id,
+            "callbackType": "STREAM",
+            "userId": sender_id,
+            "cardData": { "cardParamMap": { "content": content } },
+            "imRobotOpenSpaceModel": space_model,
+            "openSpaceId": open_space_id,
+            "imRobotOpenDeliverModel": {
+                "spaceType": "IM_ROBOT",
                 "robotCode": self.app_key,
-            }))
-            .send().await?
-            .json().await?;
+            },
+            "userIdType": 1
+        });
 
-        let key = resp.key.unwrap_or_default();
-        Ok((key.clone(), key))
+        let resp = self.http
+            .post(format!("{DINGTALK_API_BASE}/v1.0/card/instances/createAndDeliver"))
+            .header("x-acs-dingtalk-access-token", &token)
+            .json(&body)
+            .send().await?;
+        let status = resp.status();
+        let resp_body = resp.text().await?;
+        tracing::debug!("dingtalk card create: status={status}");
+
+        if !status.is_success() {
+            anyhow::bail!("card create failed: {resp_body}");
+        }
+        Ok(track_id)
     }
 
-    pub async fn update_message(&self, _msg_id: &str, _markdown: &str) -> anyhow::Result<()> {
-        // 钉钉暂不支持消息更新，noop
+    pub async fn streaming_update_card(&self, track_id: &str, content: &str, is_final: bool) -> anyhow::Result<()> {
+        let token = self.get_access_token().await?;
+        let guid = uuid::Uuid::new_v4().to_string().replace("-", "");
+
+        let body = serde_json::json!({
+            "outTrackId": track_id,
+            "key": "content",
+            "content": content,
+            "isFull": true,
+            "isFinalize": is_final,
+            "guid": guid
+        });
+
+        let resp = self.http
+            .put(format!("{DINGTALK_API_BASE}/v1.0/card/streaming"))
+            .header("x-acs-dingtalk-access-token", &token)
+            .json(&body)
+            .send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let resp_body = resp.text().await?;
+            tracing::warn!("dingtalk card stream update failed: status={status}, body={resp_body}");
+        }
         Ok(())
     }
 
     pub async fn download_resource(&self, _msg_id: &str, download_code: &str) -> anyhow::Result<Vec<u8>> {
         let token = self.get_access_token().await?;
-        let bytes = self.http
+        let resp = self.http
             .post(format!("{DINGTALK_API_BASE}/v1.0/robot/messageFiles/download"))
             .header("x-acs-dingtalk-access-token", &token)
             .json(&serde_json::json!({
                 "downloadCode": download_code,
                 "robotCode": self.app_key,
             }))
-            .send().await?
-            .bytes().await?;
-        Ok(bytes.to_vec())
+            .send().await?;
+        let status = resp.status();
+        let body = resp.bytes().await?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&body);
+            tracing::warn!("dingtalk download failed: status={status}, body={text}");
+            anyhow::bail!("download failed: {status}");
+        }
+        // API 返回 JSON 包含 downloadUrl，需要二次下载
+        let parsed: serde_json::Value = serde_json::from_slice(&body)?;
+        if let Some(url) = parsed.get("downloadUrl").and_then(|v| v.as_str()) {
+            let img_resp = self.http.get(url).send().await?;
+            let img_bytes = img_resp.bytes().await?;
+            tracing::debug!("dingtalk image downloaded: {} bytes", img_bytes.len());
+            Ok(img_bytes.to_vec())
+        } else {
+            anyhow::bail!("missing downloadUrl in response");
+        }
     }
 
     pub async fn upload_image(&self, file_name: &str, data: &[u8]) -> anyhow::Result<String> {
@@ -371,8 +494,8 @@ impl DingtalkClient {
             .post(format!("{DINGTALK_API_BASE}/v1.0/robot/groupMessages/send"))
             .header("x-acs-dingtalk-access-token", &token)
             .json(&serde_json::json!({
-                "msgKey": "sampleMarkdown",
-                "msgParam": serde_json::json!({ "title": "Message", "text": markdown }).to_string(),
+                "msgKey": "sampleText",
+                "msgParam": serde_json::json!({ "content": markdown }).to_string(),
                 "robotCode": self.app_key,
                 "openConversationId": chat_id,
             }))
