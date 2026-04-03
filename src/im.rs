@@ -18,6 +18,9 @@
 mod feishu;
 pub use self::feishu::FeishuChannel;
 
+mod dingtalk;
+pub use self::dingtalk::DingtalkChannel;
+
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
