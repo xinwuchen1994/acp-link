@@ -31,10 +31,18 @@ pub struct FeishuConfig {
     pub app_secret: String,
 }
 
+/// 钉钉应用配置
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DingtalkConfig {
+    pub app_key: String,
+    pub app_secret: String,
+}
+
 /// IM 平台配置（互斥，只能配置一个平台）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImConfig {
     pub feishu: Option<FeishuConfig>,
+    pub dingtalk: Option<DingtalkConfig>,
 }
 
 impl ImConfig {
@@ -42,6 +50,8 @@ impl ImConfig {
     pub fn platform(&self) -> Option<&'static str> {
         if self.feishu.is_some() {
             Some("feishu")
+        } else if self.dingtalk.is_some() {
+            Some("dingtalk")
         } else {
             None
         }
@@ -49,9 +59,14 @@ impl ImConfig {
 
     /// 校验恰好配置了一个平台
     pub fn validate(&self) -> Result<()> {
-        match self.platform() {
-            Some(_) => Ok(()),
-            None => anyhow::bail!("未配置 IM 平台，请在 [im.feishu] 中填写配置"),
+        let count = [self.feishu.is_some(), self.dingtalk.is_some()]
+            .iter()
+            .filter(|&&v| v)
+            .count();
+        match count {
+            0 => anyhow::bail!("未配置 IM 平台，请在 [im.feishu] 或 [im.dingtalk] 中填写配置"),
+            1 => Ok(()),
+            _ => anyhow::bail!("只能配置一个 IM 平台，请移除多余的配置"),
         }
     }
 }
@@ -418,6 +433,70 @@ pool_size = 8
             result.unwrap().im.feishu.as_ref().unwrap().app_id,
             "cli_test"
         );
+
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn test_load_dingtalk_config() {
+        let tmp = make_temp_dir();
+        let content = r#"
+[im.dingtalk]
+app_key = "dk_test"
+app_secret = "dk_secret"
+
+[backend]
+cmd = "kiro"
+args = ["acp"]
+"#;
+        let config_path = tmp.join("config.toml");
+        std::fs::write(&config_path, content).unwrap();
+
+        let config = AppConfig::load(&config_path).expect("should load dingtalk config");
+        let dt = config.im.dingtalk.as_ref().expect("dingtalk config should exist");
+        assert_eq!(dt.app_key, "dk_test");
+        assert_eq!(dt.app_secret, "dk_secret");
+        assert!(config.im.feishu.is_none());
+
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn test_mutual_exclusion_both_platforms_fails() {
+        let tmp = make_temp_dir();
+        let content = r#"
+[im.feishu]
+app_id = "x"
+app_secret = "y"
+
+[im.dingtalk]
+app_key = "a"
+app_secret = "b"
+
+[backend]
+cmd = "kiro"
+"#;
+        let config_path = tmp.join("config.toml");
+        std::fs::write(&config_path, content).unwrap();
+
+        let result = AppConfig::load(&config_path);
+        assert!(result.is_err());
+
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn test_no_platform_configured_fails() {
+        let tmp = make_temp_dir();
+        let content = r#"
+[backend]
+cmd = "kiro"
+"#;
+        let config_path = tmp.join("config.toml");
+        std::fs::write(&config_path, content).unwrap();
+
+        let result = AppConfig::load(&config_path);
+        assert!(result.is_err());
 
         std::fs::remove_dir_all(&tmp).ok();
     }
