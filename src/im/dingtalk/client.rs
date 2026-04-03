@@ -97,10 +97,10 @@ impl DingtalkClient {
         // Check cache
         {
             let guard = self.token.read().await;
-            if let Some(ref cached) = *guard {
-                if Instant::now() < cached.expires_at {
-                    return Ok(cached.token.clone());
-                }
+            if let Some(ref cached) = *guard
+                && Instant::now() < cached.expires_at
+            {
+                return Ok(cached.token.clone());
             }
         }
         // Fetch new token
@@ -197,6 +197,7 @@ impl DingtalkClient {
         }
         #[derive(Deserialize)]
         struct StreamEventHeaders {
+            #[allow(dead_code)]
             #[serde(rename = "contentType")]
             content_type: Option<String>,
             #[serde(rename = "messageId")]
@@ -207,15 +208,15 @@ impl DingtalkClient {
         let event: StreamEvent = serde_json::from_str(text)?;
 
         // Ack the event
-        if let Some(ref headers) = event.headers {
-            if let Some(ref mid) = headers.message_id {
-                let ack = serde_json::json!({
-                    "code": 200,
-                    "headers": { "contentType": "application/json", "messageId": mid },
-                    "message": "OK", "data": ""
-                });
-                let _ = write.send(WsMsg::Text(ack.to_string().into())).await;
-            }
+        if let Some(ref headers) = event.headers
+            && let Some(ref mid) = headers.message_id
+        {
+            let ack = serde_json::json!({
+                "code": 200,
+                "headers": { "contentType": "application/json", "messageId": mid },
+                "message": "OK", "data": ""
+            });
+            let _ = write.send(WsMsg::Text(ack.to_string().into())).await;
         }
 
         // Only process bot callback events
