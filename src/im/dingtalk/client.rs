@@ -15,6 +15,64 @@ struct CachedToken {
     expires_at: Instant,
 }
 
+/// 钉钉原始消息
+#[derive(Debug, Clone)]
+pub struct DingtalkMessage {
+    pub msg_id: String,
+    pub conversation_id: String,
+    pub conversation_type: String,
+    pub sender_id: String,
+    pub content: DingtalkMessageContent,
+    pub timestamp: u64,
+    pub topic_id: Option<String>,
+}
+
+/// 钉钉消息内容
+#[derive(Debug, Clone)]
+pub enum DingtalkMessageContent {
+    Text(String),
+    Image { download_code: String },
+    File { download_code: String, file_name: String, file_size: u64 },
+    Audio { download_code: String, duration_ms: u32 },
+    Video { download_code: String, file_name: String, duration_ms: u32, width: u32, height: u32 },
+    Unsupported { message_type: String, raw_content: String },
+}
+
+fn parse_message_content(msg_type: &str, raw: &str) -> DingtalkMessageContent {
+    let v: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+    match msg_type {
+        "text" => {
+            DingtalkMessageContent::Text(v.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string())
+        }
+        "picture" => {
+            let download_code = v.get("downloadCode")
+                .or_else(|| v.get("photoURL"))
+                .and_then(|v| v.as_str()).unwrap_or("").to_string();
+            DingtalkMessageContent::Image { download_code }
+        }
+        "file" => DingtalkMessageContent::File {
+            download_code: v.get("downloadCode").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            file_name: v.get("fileName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            file_size: v.get("fileSize").and_then(|v| v.as_u64()).unwrap_or(0),
+        },
+        "audio" => DingtalkMessageContent::Audio {
+            download_code: v.get("downloadCode").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            duration_ms: v.get("duration").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+        },
+        "video" => DingtalkMessageContent::Video {
+            download_code: v.get("downloadCode").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            file_name: v.get("fileName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            duration_ms: v.get("duration").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+            width: v.get("videoMediaWidth").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+            height: v.get("videoMediaHeight").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+        },
+        _ => DingtalkMessageContent::Unsupported {
+            message_type: msg_type.to_string(),
+            raw_content: raw.to_string(),
+        },
+    }
+}
+
 #[derive(Clone)]
 pub struct DingtalkClient {
     app_key: String,
@@ -101,5 +159,56 @@ mod tests {
         let client = DingtalkClient::new("key", "secret");
         let guard = client.token.blocking_read();
         assert!(guard.is_none());
+    }
+
+    #[test]
+    fn test_parse_text_content() {
+        let content = parse_message_content("text", r#"{"content":"hello world"}"#);
+        match content {
+            DingtalkMessageContent::Text(s) => assert_eq!(s, "hello world"),
+            _ => panic!("expected Text"),
+        }
+    }
+
+    #[test]
+    fn test_parse_text_content_empty() {
+        let content = parse_message_content("text", r#"{"content":""}"#);
+        match content {
+            DingtalkMessageContent::Text(s) => assert!(s.is_empty()),
+            _ => panic!("expected Text"),
+        }
+    }
+
+    #[test]
+    fn test_parse_image_content() {
+        let content = parse_message_content("picture", r#"{"photoURL":"https://example.com/img.png"}"#);
+        match content {
+            DingtalkMessageContent::Image { download_code } => assert!(!download_code.is_empty()),
+            _ => panic!("expected Image"),
+        }
+    }
+
+    #[test]
+    fn test_parse_file_content() {
+        let content = parse_message_content("file", r#"{"downloadCode":"abc","fileName":"doc.pdf","fileSize":1024}"#);
+        match content {
+            DingtalkMessageContent::File { download_code, file_name, file_size } => {
+                assert_eq!(download_code, "abc");
+                assert_eq!(file_name, "doc.pdf");
+                assert_eq!(file_size, 1024);
+            }
+            _ => panic!("expected File"),
+        }
+    }
+
+    #[test]
+    fn test_parse_unsupported_content() {
+        let content = parse_message_content("richText", r#"{"rich":"data"}"#);
+        match content {
+            DingtalkMessageContent::Unsupported { message_type, .. } => {
+                assert_eq!(message_type, "richText");
+            }
+            _ => panic!("expected Unsupported"),
+        }
     }
 }
